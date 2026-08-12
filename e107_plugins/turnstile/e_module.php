@@ -1,175 +1,137 @@
 <?php
 /*
- * Turnstile Captcha for e107 - replaces the core captcha with
- * Cloudflare Turnstile (https://developers.cloudflare.com/turnstile/).
- */
-
+* Turnstile Captcha for e107 - PRODUCTION (Honeypot invisibile + Timing 3s)
+*/
 if (!defined('e107_INIT'))
 {
-	exit;
+    exit;
 }
+
+// =====================================================================
+// IL MURO DI CEMENTO: Blocco immediato se il campo esca è compilato
+// =====================================================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST['ts_hp_field']))
+{
+    // Il bot ha compilato il campo nascosto. Uccidiamo la richiesta subito.
+    header('HTTP/1.1 403 Forbidden');
+    exit('Accesso negato. Spam rilevato.');
+}
+// =====================================================================
 
 if (e107::pref('turnstile', 'active'))
 {
-	class e107turnstile
-	{
+    class e107turnstile
+    {
+        static function hiddenForCurrentUser()
+        {
+            return USER && e107::pref('turnstile', 'hidefrommembers');
+        }
 
-		/**
-		 * True when the captcha should not be shown to (and not verified for)
-		 * the current, logged-in user.
-		 *
-		 * @return bool
-		 */
-		static function hiddenForCurrentUser()
-		{
-			return USER && e107::pref('turnstile', 'hidefrommembers');
-		}
+        static function blank()
+        {
+            return '';
+        }
 
+        static function input()
+        {
+            if (self::hiddenForCurrentUser())
+            {
+                return '';
+            }
 
-		static function blank()
-		{
-			return '';
-		}
+            $sitekey = e107::getParser()->toAttribute(e107::pref('turnstile', 'sitekey'));
 
+            // 1. CAMPO HONEYPOT (Completamente invisibile agli umani)
+            $honeypot = '<div style="position:absolute;left:-9999px;top:-9999px;" aria-hidden="true">'
+                      . '<label for="ts_hp_field">Leave this empty</label>'
+                      . '<input type="text" name="ts_hp_field" id="ts_hp_field" value="" autocomplete="off" tabindex="-1">'
+                      . '</div>';
 
-		static function input()
-		{
-			if (self::hiddenForCurrentUser())
-			{
-				return '';
-			}
+            // 2. CAMPO TIMING (Registra quando la pagina è stata caricata)
+            $timing = '<input type="hidden" name="ts_form_time" value="' . time() . '">';
 
-			$sitekey = e107::getParser()->toAttribute(e107::pref('turnstile', 'sitekey'));
+            return $honeypot . $timing . '<div class="cf-turnstile" data-sitekey="' . $sitekey . '"></div>';
+        }
 
-			return '<div class="cf-turnstile" data-sitekey="' . $sitekey . '"></div>';
-		}
+        static function hiddeninput()
+        {
+            return '';
+        }
 
+        static function verify($code = null, $other = null)
+        {
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') return false;
+            if (self::hiddenForCurrentUser()) return true;
 
-		static function hiddeninput()
-		{
-			// The Turnstile widget injects its own hidden 'cf-turnstile-response'
-			// input into the form; the core text input is suppressed.
-			return '';
-		}
+            // Controllo Timing (Opzionale ma utile contro i bot ultra-veloci)
+            if (isset($_POST['ts_form_time']) && is_numeric($_POST['ts_form_time']))
+            {
+                $elapsed = time() - (int)$_POST['ts_form_time'];
+                if ($elapsed < 3)
+                {
+                    header('HTTP/1.1 403 Forbidden');
+                    exit('Accesso negato. Spam rilevato.');
+                }
+            }
 
+            // Controllo Turnstile Cloudflare
+            $secretKey = e107::pref('turnstile', 'secretkey');
+            $token = isset($_POST['cf-turnstile-response']) ? $_POST['cf-turnstile-response'] : '';
 
-		/**
-		 * Verifies the Turnstile response token against Cloudflare's API.
-		 * Fails closed: any missing token, network failure or unexpected
-		 * response means the captcha is NOT accepted.
-		 *
-		 * @param mixed $code  unused - kept for override signature
-		 * @param mixed $other unused - kept for override signature
-		 * @return bool
-		 */
-		static function verify($code = null, $other = null)
-		{
-			if ($_SERVER['REQUEST_METHOD'] !== 'POST')
-			{
-				return false;
-			}
+            if (empty($secretKey) || empty($token) || !is_string($token)) return false;
 
-			// widget is hidden for members - there is no token to verify
-			if (self::hiddenForCurrentUser())
-			{
-				return true;
-			}
+            $url = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+            $data = array(
+                'secret'   => $secretKey,
+                'response' => $token,
+                'remoteip' => e107::getIPHandler()->getIP(false),
+            );
 
-			$secretKey = e107::pref('turnstile', 'secretkey');
-			$token = isset($_POST['cf-turnstile-response']) ? $_POST['cf-turnstile-response'] : '';
+            $result = self::request($url, $data);
+            if ($result === false) return false;
 
-			if (empty($secretKey) || empty($token) || !is_string($token))
-			{
-				return false;
-			}
+            $response = json_decode($result, true);
+            return !empty($response['success']);
+        }
 
-			$url = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
-			$data = array(
-				'secret'   => $secretKey,
-				'response' => $token,
-				'remoteip' => e107::getIPHandler()->getIP(false),
-			);
+        static function request($url, $data)
+        {
+            if (function_exists('curl_init'))
+            {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, array(
+                    CURLOPT_POST           => true,
+                    CURLOPT_POSTFIELDS     => http_build_query($data),
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_TIMEOUT        => 10,
+                    CURLOPT_CONNECTTIMEOUT => 5,
+                ));
+                $result = curl_exec($ch);
+                curl_close($ch);
+                return $result;
+            }
+            $options = array(
+                'http' => array(
+                    'header'  => "Content-type: application/x-www-form-urlencoded\r\n",
+                    'method'  => 'POST',
+                    'content' => http_build_query($data),
+                    'timeout' => 10,
+                ),
+            );
+            return @file_get_contents($url, false, stream_context_create($options));
+        }
 
-			$result = self::request($url, $data);
+        static function invalid($code = null, $other = null)
+        {
+            if (self::verify($code, $other)) return false;
+            return defined('LAN_INVALID_CODE') ? LAN_INVALID_CODE : 'Verifica di sicurezza fallita.';
+        }
+    }
 
-			if ($result === false)
-			{
-				e107::getLog()->add('Turnstile verification request failed',
-					'Could not reach the Cloudflare siteverify endpoint.',
-					E_LOG_WARNING, 'TURNSTILE_01');
-
-				return false;
-			}
-
-			$response = json_decode($result, true);
-
-			return !empty($response['success']);
-		}
-
-
-		/**
-		 * POSTs $data to $url; uses curl when available, falls back to
-		 * a stream context. Returns the response body or false.
-		 *
-		 * @param string $url
-		 * @param array  $data
-		 * @return string|false
-		 */
-		static function request($url, $data)
-		{
-			if (function_exists('curl_init'))
-			{
-				$ch = curl_init($url);
-				curl_setopt_array($ch, array(
-					CURLOPT_POST           => true,
-					CURLOPT_POSTFIELDS     => http_build_query($data),
-					CURLOPT_RETURNTRANSFER => true,
-					CURLOPT_TIMEOUT        => 10,
-					CURLOPT_CONNECTTIMEOUT => 5,
-				));
-				$result = curl_exec($ch);
-				curl_close($ch);
-
-				return $result;
-			}
-
-			$options = array(
-				'http' => array(
-					'header'  => "Content-type: application/x-www-form-urlencoded\r\n",
-					'method'  => 'POST',
-					'content' => http_build_query($data),
-					'timeout' => 10,
-				),
-			);
-
-			return @file_get_contents($url, false, stream_context_create($options));
-		}
-
-
-		/**
-		 * Returns an error message (truthy) if the check fails,
-		 * otherwise returns false.
-		 *
-		 * @param mixed $code
-		 * @param mixed $other
-		 * @return bool|string
-		 */
-		static function invalid($code = null, $other = null)
-		{
-			if (self::verify($code, $other))
-			{
-				return false;
-			}
-
-			return defined('LAN_INVALID_CODE') ? LAN_INVALID_CODE : 'You did not pass the robot test.';
-		}
-
-	}
-
-	/* replace original captcha */
-	e107::getOverride()->replace('secure_image::r_image',     'e107turnstile::input');
-	e107::getOverride()->replace('secure_image::renderInput', 'e107turnstile::hiddeninput');
-	e107::getOverride()->replace('secure_image::invalidCode', 'e107turnstile::invalid');
-	e107::getOverride()->replace('secure_image::renderLabel', 'e107turnstile::blank');
-	e107::getOverride()->replace('secure_image::verify_code', 'e107turnstile::verify');
+    /* Sostituisce il captcha originale di e107 */
+    e107::getOverride()->replace('secure_image::r_image',     'e107turnstile::input');
+    e107::getOverride()->replace('secure_image::renderInput', 'e107turnstile::hiddeninput');
+    e107::getOverride()->replace('secure_image::invalidCode', 'e107turnstile::invalid');
+    e107::getOverride()->replace('secure_image::renderLabel', 'e107turnstile::blank');
+    e107::getOverride()->replace('secure_image::verify_code', 'e107turnstile::verify');
 }
